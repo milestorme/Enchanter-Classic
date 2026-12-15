@@ -11,9 +11,7 @@ end
 EC.DefaultPrefixTags = {"lf", "wtb", "looking for"}
 EC.DefaultEnchanterTags = {"lf enchanter", "looking for enchanter", "any enchanters online", "need enchanter"}
 
--- Classic Era 1.15.9 only.
--- This list intentionally contains Classic Era equipment enchants only.
--- TBC-only recipes have been removed so they cannot appear in Options or be matched in chat.
+-- Starter aliases. Scanned recipes extend this table.
 EC.DefaultRecipeTags={
 	enGB = langSplit({
 		["Enchant Boots - Minor Agility"] = "Enchant Boots - Minor Agility",
@@ -155,12 +153,14 @@ EC.DefaultRecipeTags={
 -- useful forms such as "minor stamina boots", "boots minor stam", "minor stam boot",
 -- "greater str bracers", "spell power wep", etc.  We deliberately keep the slot in
 -- generated aliases to avoid ambiguous matches between enchants sharing the same stat.
-local function ExpandDefaultRecipeAliases()
-	local recipes = EC.DefaultRecipeTags and EC.DefaultRecipeTags.enGB
+local function ExpandDefaultRecipeAliases(subset)
+	local recipes = subset or EC.DefaultRecipeTags.enGB
 	if type(recipes) ~= "table" then return end
 
 	local slotVariants = {
-		["Boots"] = {"boots", "boot"},
+		["Off-Hand"] = {"off hand", "offhand", "oh"},
+        ["Neck"] = {"neck", "necklace"},
+        ["Boots"] = {"boots", "boot"},
 		["Bracer"] = {"bracer", "bracers", "wrist"},
 		["Chest"] = {"chest"},
 		["Cloak"] = {"cloak", "cape"},
@@ -199,8 +199,11 @@ local function ExpandDefaultRecipeAliases()
 			for _, alias in ipairs(aliases) do seen[tostring(alias):lower()] = true end
 
 			local slot, effect = recipeName:match("^Enchant (2H Weapon) %- (.+)$")
-			if not slot then slot, effect = recipeName:match("^Enchant ([^-]+) %- (.+)$") end
-			if slot and effect and slotVariants[slot] then
+			if not slot then slot, effect = recipeName:match("^Enchant (.-) %- (.+)$") end
+			if slot == "Necklace" then slot = "Neck" end
+            if slot and slot:lower():gsub("[%s%-]", "") == "offhand" then slot = "Off-Hand" end
+            if slot and effect then
+                slotVariants[slot] = slotVariants[slot] or {slot:lower()}
 				local effects = {effect:lower()}
 				local shortEffect = abbreviated(effect)
 				if shortEffect then table.insert(effects, shortEffect) end
@@ -225,3 +228,42 @@ local function ExpandDefaultRecipeAliases()
 end
 
 ExpandDefaultRecipeAliases()
+
+-- A recipe is eligible only if the profession window actually listed it.
+function EC.RegisterEnchant(name)
+    if not EC.DefaultRecipeTags.enGB[name] then
+        local tags = {name:lower()}
+        ExpandDefaultRecipeAliases({[name] = tags})
+        EC.DefaultRecipeTags.enGB[name] = tags
+        return true
+    end
+end
+
+local stats = {
+    agility="agi", stamina="stam", strength="str", intellect="int",
+    spirit="spi", ["spell power"]="sp", ["attack power"]="ap",
+    ["critical strike"]="crit", armor="armour", ["all stats"]="stats",
+}
+function EC.NumericAliases(name, description)
+    if type(description) ~= "string" then return end
+    local slot = name:match("^Enchant (.-) %- ")
+    if not slot then return end
+    local desc = description:lower():gsub("%%","")
+    local slots = {slot:lower()}
+    if slot:find("^Off") then slots = {"oh","off hand","offhand"}
+    elseif slot:find("^Neck") then slots = {"neck","necklace"}
+    elseif slot == "2H Weapon" then slots = {"2h","2h weapon"} end
+    for stat, short in pairs(stats) do
+        local amount = desc:match("(%d+)%s+"..stat.."%f[%A]") or desc:match("%f[%a]"..stat.." by (%d+)")
+        if amount then
+            local result = {}
+            for _, part in ipairs(slots) do
+                for _, word in ipairs({stat,short}) do
+                    table.insert(result, amount.." "..word.." "..part)
+                    table.insert(result, part.." "..amount.." "..word)
+                end
+            end
+            return result
+        end
+    end
+end

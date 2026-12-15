@@ -1,3 +1,17 @@
+Enchanter v1.7.2
+----------------
+- Combined Classic Era 1.15.9 and WoW Forever 1.60.1 in one package with automatic client detection.
+- Kept Classic realm-qualified names and short-name blacklist matching. Forever uses full first and last names.
+- Added discovery of English equipment enchant recipes from the profession window, including Forever neck and off-hand enchants.
+- Added /ec recipes to list scanned enchants and /ec test <request> to preview matches and materials without whispering or inviting.
+- Added numeric aliases from readable recipe descriptions and improved rank matching for multi-enchant requests.
+- Indexed recipe aliases and spell IDs, cached reagent data during scan retries and deferred recipe Options fields until needed.
+- Preserved previous scans when the profession window is empty or unstable. New recipes appear in Options without a reload.
+- Fixed debug-mode whispers and prevented delayed responses after pausing or declining a request.
+- Fixed journal entries from cancelled trades and previously enchanted items. Confirmed trades use the latest customer offer, including zero tips.
+- Fixed Options field saving and reset behaviour. Isolated fallback minimap libraries to avoid conflicts with other addons.
+- Retained existing settings, custom aliases and trade history. After updating, clear profession filters, expand all categories and run /ec scan.
+
 Enchanter v1.7.1
 ----------------
 - Fixed multi-enchant requests only responding to one enchant when another valid alias came from updated/custom Options data.

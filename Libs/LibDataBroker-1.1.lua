@@ -1,3 +1,5 @@
+local _, EC = ...
+local LibStub = EC.PrivateStub
 assert(LibStub and LibStub("CallbackHandler-1.0",true),"LibDataBroker-1.1 requires LibStub and CallbackHandler-1.0")
 local lib,old=LibStub:NewLibrary("LibDataBroker-1.1",4); if not lib then return end
 lib.callbacks=lib.callbacks or LibStub("CallbackHandler-1.0"):New(lib); lib.objects=lib.objects or {}

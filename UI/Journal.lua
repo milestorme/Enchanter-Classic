@@ -41,7 +41,7 @@ local function UpdateJournal()
     local history = History()
     local maxOffset = math.max(0, #history - ROWS)
     offset = math.max(0, math.min(offset, maxOffset))
-    journal.count:SetText(string.format("Showing latest %d of 1,000 trades", #history))
+    journal.count:SetText(string.format("%d entries • 1,000 maximum", #history))
 
     local totalGold, totalTrades = 0, 0
     if EC.DBChar and EC.DBChar.Earnings then
@@ -53,9 +53,9 @@ local function UpdateJournal()
     for i = 1, ROWS do
         local row = rows[i]
         local entry = history[offset + i]
-        if entry then
+        if type(entry) == "table" then
             row.entry = entry
-            row.date:SetText(date("%d/%m/%y %H:%M", entry.Time or time()))
+            row.date:SetText(date("%d/%m/%y %H:%M", tonumber(entry.Time) or time()))
             row.player:SetText(PlayerText(entry))
             row.enchant:SetText(entry.Enchant or "Unknown enchant")
             row.gold:SetText(MoneyText(entry.Gold))
@@ -138,7 +138,7 @@ end
 
 function EC.OpenJournal()
     local f=CreateJournal()
-    if f:IsShown() then f:Hide() else offset=0; f:Show(); UpdateJournal() end
+    if f:IsShown() then f:Hide() else offset=0; f:Show() end
 end
 
 function EC.RefreshJournal()

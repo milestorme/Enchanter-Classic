@@ -23,12 +23,16 @@ function EC.InitMinimap()
     local LDB = LibStub and LibStub:GetLibrary("LibDataBroker-1.1", true)
     local DBIcon = LibStub and LibStub:GetLibrary("LibDBIcon-1.0", true)
     if not LDB or not DBIcon then
+        LDB = EC.PrivateStub:GetLibrary("LibDataBroker-1.1")
+        DBIcon = EC.PrivateStub:GetLibrary("LibDBIcon-1.0")
+    end
+    if not LDB or not DBIcon then
         print("|cFFFF1C1CEnchanter:|r Minimap libraries failed to load.")
         return
     end
 
-    EC.DB.Minimap = EC.DB.Minimap or { minimapPos = 220 }
-    EC.DB.Minimap.hide = false
+    if type(EC.DB.Minimap) ~= "table" then EC.DB.Minimap = { minimapPos = 220 } end
+
     if type(EC.DB.Minimap.minimapPos) ~= "number" then EC.DB.Minimap.minimapPos = 220 end
 
     local broker = LDB:NewDataObject(BROKER_NAME, {
@@ -67,13 +71,13 @@ function EC.InitMinimap()
     })
 
     DBIcon:Register(BROKER_NAME, broker, EC.DB.Minimap)
-    DBIcon:Show(BROKER_NAME)
+    if not EC.DB.Minimap.hide then DBIcon:Show(BROKER_NAME) end
     EC.MinimapBroker = broker
     EC.MinimapInitialized = true
 end
 
 
--- Native AddOn Compartment support (Classic Era 1.15.9).  This is separate
+-- Native AddOn Compartment support.  This is separate
 -- from the LibDBIcon minimap button: users get both the normal draggable
 -- minimap launcher and an entry in Blizzard's AddOn Compartment.
 function Enchanter_OnAddonCompartmentClick(addonName, buttonName)

@@ -1,18 +1,5 @@
 local TOCNAME,EC=...
 
--- Backwards/compatibility: some bundled Option libs expose their API
--- under different addon locals (GBB, Addon) or a plain `Options` table.
--- Ensure `EC.OptionsBuilder` is set so calls to it do not fail.
-if not EC.OptionsBuilder then
-	if type(GBB) == "table" and GBB.OptionsBuilder then
-		EC.OptionsBuilder = GBB.OptionsBuilder
-	elseif type(Addon) == "table" and Addon.OptionsBuilder then
-		EC.OptionsBuilder = Addon.OptionsBuilder
-	elseif type(Options) == "table" and Options.Init then
-		EC.OptionsBuilder = Options
-	end
-end
-
 --Options
 -------------------------------------------------------------------------------------
 -- Minimal legacy shim: provide `EC.Options.DoOk/DoCancel/DoDefault` so
@@ -26,21 +13,9 @@ if not EC.Options then
 	function EC.Options.DoCancel()
 		EC.OptionsUpdate()
 	end
-	function EC.Options.DoDefault()
-		EC.Default()
-		EC.OptionsUpdate()
-		if EC.OptionsBuilder and EC.OptionsBuilder.DefaultRegisteredVariables then
-			EC.OptionsBuilder.DefaultRegisteredVariables()
-		end
-	end
-end
-
-function EC.UpdateTags()
-	for k, _ in pairs(EC.DBChar.RecipeList) do
-		if EC.DB.Custom[k] ~= nil and EC.DB.Custom[k] ~= "" then
-			EC.DBChar.RecipeList[k] = EC.Tool.Split(EC.DB.Custom[k]:lower(),",")
-		end
-	end
+    function EC.Options.DoDefault()
+        EC.Default()
+    end
 end
 
 local function SplitAliases(value)
@@ -91,10 +66,11 @@ local function RemoveBadShippedAliases(recipeName, aliases)
 	return cleaned
 end
 
-function EC.MergeDefaultCustomTags()
+function EC.MergeDefaultCustomTags(missingOnly)
 	EC.RecipeTags = EC.DefaultRecipeTags
 	for recipeName, defaults in pairs(EC.RecipeTags["enGB"] or {}) do
-		local existing = SplitAliases(EC.DB.Custom[recipeName])
+		if not missingOnly or not EC.DB.Custom[recipeName] then
+        local existing = SplitAliases(EC.DB.Custom[recipeName])
 		existing = RemoveBadShippedAliases(recipeName, existing)
 		local seen = {}
 		for _, alias in ipairs(existing) do seen[alias:lower()] = true end
@@ -107,6 +83,7 @@ function EC.MergeDefaultCustomTags()
 			end
 		end
 		EC.DB.Custom[recipeName] = table.concat(existing, ",")
+        end
 	end
 end
 
@@ -118,15 +95,12 @@ function EC.DefaultCustomTags()
 end
 
 function EC.Default()
-	EC.EnchanterTags = EC.DefaultEnchanterTags
-	EC.PrefixTags = EC.DefaultPrefixTags
-	EC.RecipeTags = EC.DefaultRecipeTags
-	EC.DefaultCustomTags()
+    EC.DefaultCustomTags()
+    EC.OptionsBuilder.DefaultRegisteredVariables()
+    EC.OptionsUpdate()
 end
 
-function EC.OptionsUpdate() 
-
-	EC.UpdateTags()
+function EC.OptionsUpdate()
 	EC.BlackList = EC.Tool.Split(tostring(EC.DB.Custom.BlackList or ""):lower(), ",")
 	EC.PrefixTags = EC.Tool.Split(tostring(EC.DB.Custom.SearchPrefix or ""):lower(), ",")
 	EC.EnchanterTags = EC.Tool.Split(tostring(EC.DB.Custom.GenericPrefix or ""):lower(), ",")
@@ -159,28 +133,19 @@ function EC.OptionsInit ()
 	-- OptionsUpdate() so that Enchanter's cached tag lists stay in sync.
 	local function MakeEditBoxSaved(db, key, default, label, width, height, numeric)
 		local eb = EC.OptionsBuilder.AddEditBoxToCurrentPanel(db, key, default, label, width, height, numeric)
-		eb:SetText(eb:GetSavedValue())
-		-- mirror what the library normally does on EnterPressed: update the
-		-- saved value stored inside the frame so that OnEditFocusLost doesn’t
-		-- immediately overwrite our change with the old one.
-		eb:HookScript("OnEnterPressed", function(self)
-			local text = self:GetText()
-			self:SetSavedValue(text)
-			self:ClearFocus()
-			EC.OptionsUpdate()
-		end)
-		-- replace the built-in focus‑lost handler so our save logic runs first.
-		-- the original script simply synced the editbox text from its saved value,
-		-- so call it after updating the saved value.
-		local origLost = eb:GetScript("OnEditFocusLost")
-		eb:SetScript("OnEditFocusLost", function(self)
-			local text = self:GetText()
-			self:SetSavedValue(text)
-			EC.OptionsUpdate()
-			if origLost then
-				origLost(self)
-			end
-		end)
+        -- Enter causes focus loss. Use one commit path for both.
+        eb:SetScript("OnEnterPressed",function(self) self:ClearFocus() end)
+        eb:SetScript("OnEditFocusLost", function(self)
+            local value = self:GetText()
+            if key ~= "MsgPrefix" then value = value:match("^%s*(.-)%s*$") end
+            if numeric then value = math.max(0, tonumber(value) or default) end
+            if value ~= self:GetSavedValue() then
+                self:SetSavedValue(value)
+                if db == EC.DB.Custom then EC.OptionsUpdate() end
+            end
+            self:SetText(self:GetSavedValue())
+            self:SetCursorPosition(0)
+        end)
 		return eb
 	end
 
@@ -227,11 +192,19 @@ function EC.OptionsInit ()
 
 	-- Recipe Tags - grouped by equipment slot and alphabetized within each group.
 	-- Lua pairs() has no defined order, which made this section appear random.
-	local slotOrder = {"Boots", "Bracer", "Chest", "Cloak", "Gloves", "Shield", "Weapon", "2H Weapon", "Other"}
+	local fields = {}
+    local panel = EC.OptionsBuilder.CategoryPanels[1]
+    local built = false
+    function EC.BuildRecipeFields()
+    if not panel:IsShown() or built then return end
+    built = true
+    local slotOrder = {"Boots", "Bracer", "Chest", "Cloak", "Gloves", "Neck", "Off-Hand", "Shield", "Weapon", "2H Weapon", "Other"}
 	local groupedRecipes = {}
 	for _, slot in ipairs(slotOrder) do groupedRecipes[slot] = {} end
 
 	local function GetRecipeSlot(recipeName)
+        if recipeName:find("^Enchant Neck") then return "Neck" end
+        if recipeName:find("^Enchant Off[ %-]?[Hh]and") then return "Off-Hand" end
 		if recipeName:find("^Enchant Boots %- ") then return "Boots" end
 		if recipeName:find("^Enchant Bracer %- ") then return "Bracer" end
 		if recipeName:find("^Enchant Chest %- ") then return "Chest" end
@@ -244,7 +217,7 @@ function EC.OptionsInit ()
 	end
 
 	for recipeName in pairs(EC.RecipeTags["enGB"]) do
-		table.insert(groupedRecipes[GetRecipeSlot(recipeName)], recipeName)
+		if not fields[recipeName] then table.insert(groupedRecipes[GetRecipeSlot(recipeName)], recipeName) end
 	end
 
 	for _, slot in ipairs(slotOrder) do
@@ -255,10 +228,17 @@ function EC.OptionsInit ()
 			EC.OptionsBuilder.AddHeaderToCurrentPanel(slot .. " Enchants")
 			for _, recipeName in ipairs(recipes) do
 				local txt = EC.Tool.Combine(EC.RecipeTags["enGB"][recipeName], ",")
-				MakeEditBoxSaved(EC.DB.Custom, recipeName, txt, recipeName, 345, 300, false)
+				fields[recipeName] = MakeEditBoxSaved(EC.DB.Custom, recipeName, txt, recipeName, 345, 300, false)
 			end
 		end
 	end
 
-	EC.OptionsUpdate() 
+    EC.OptionsBuilder.CurrentPanel.UpdateScrollLayout()
+    end
+    panel:HookScript("OnShow",EC.BuildRecipeFields)
+    function EC.RefreshRecipeFields()
+        built = false
+        EC.BuildRecipeFields()
+    end
+    EC.OptionsUpdate()
 end

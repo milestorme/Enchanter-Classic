@@ -1,6 +1,14 @@
 local TOCNAME,EC=...
 Enchanter_Addon=EC
 
+-- Detect the running client independently of the manifest selected at startup.
+local version, build, buildDate, interface
+if GetBuildInfo then version, build, buildDate, interface = GetBuildInfo() end
+interface = tonumber(interface) or 0
+EC.IsForever = (interface >= 16000 and interface < 16100)
+    or (type(version) == "string" and version:match("^1%.60%.") ~= nil)
+EC.Client = EC.IsForever and "WoW Forever" or "Classic Era"
+
 
 EC.Initialized = false
 EC.PlayerList = {}
@@ -10,21 +18,14 @@ EC.ManualRejectCooldowns = {}
 EC.ManualRejectPhrasesCompiled = {}
 EC.SessionGold = 0
 EC.SessionTrades = 0
-local preTradeGold = nil
-local targetTradeGold = 0
-local pendingTradeGold = 0
-local tradeRecorded = false
-local tradeEnchantDetected = false
-local tradeEnchantName = nil
-local tradePartnerName = nil
-local tradePartnerClass = nil
-local tradeActive = false
-local tradeSequence = 0
-local tradeBothAccepted = false
+local trade
+local function Secret(value)
+    return issecretvalue and issecretvalue(value)
+end
 local PLAYER_RESPONSE_COOLDOWN = 60
 
 -- Persistent earnings use aggregate totals plus a fixed-size session history.
--- We never store one record per trade, keeping SavedVariables small long-term.
+-- Journal and session rows are capped independently.
 local MAX_EARNINGS_SESSIONS = 100
 local MAX_ENCHANT_TRADES = 1000
 
@@ -43,7 +44,9 @@ local function EnsureEarningsDB()
 	if type(db.TotalTrades) ~= "number" then db.TotalTrades = 0 end
 	if type(db.Sessions) ~= "table" then db.Sessions = {} end
 	if type(db.TradeHistory) ~= "table" then db.TradeHistory = {} end
-	if type(db.Current) ~= "table" then db.Current = {Gold = 0, Trades = 0, Started = time()} end
+	while #db.TradeHistory > MAX_ENCHANT_TRADES do table.remove(db.TradeHistory) end
+    while #db.Sessions > MAX_EARNINGS_SESSIONS do table.remove(db.Sessions) end
+    if type(db.Current) ~= "table" then db.Current = {Gold = 0, Trades = 0, Started = time()} end
 	if type(db.Current.Gold) ~= "number" then db.Current.Gold = 0 end
 	if type(db.Current.Trades) ~= "number" then db.Current.Trades = 0 end
 	if type(db.Current.Started) ~= "number" then db.Current.Started = time() end
@@ -93,30 +96,12 @@ local function PrintEarningsSummary()
 	print("  History:  " .. #db.Sessions .. " saved session(s), retaining the latest " .. MAX_EARNINGS_SESSIONS)
 end
 
-local function PrintEarningsHistory(limit)
-	local db = EnsureEarningsDB()
-	limit = math.max(1, math.min(20, tonumber(limit) or 10))
-	print("|cFFFF1C1CEnchanter|r Earnings History (latest " .. math.min(limit, #db.Sessions) .. ")")
-	if #db.Sessions == 0 then
-		print("  No completed sessions recorded yet.")
-		return
-	end
-	for i = 1, math.min(limit, #db.Sessions) do
-		local session = db.Sessions[i]
-		local dateText = date("%d/%m/%y %H:%M", session.Ended or session.Started or time())
-		print(string.format("  #%d %s - %s | %d trade(s)", i, dateText, FormatMoney(session.Gold), session.Trades or 0))
-	end
-end
 EC.EnchanterTags = EC.DefaultEnchanterTags
 EC.PrefixTags = EC.DefaultPrefixTags
 EC.RecipeTags = EC.DefaultRecipeTags
 EC.PrefixTagsCompiled = {}
 EC.BlacklistCompiled = {}
-EC.RecipeTagsMap = {}
-EC.RecipeTagList = {}
--- All configured Classic enchant aliases, including recipes this character does not know.
--- Used only to distinguish a specific enchant request from a generic "LF enchanter" request.
-EC.AllRecipeTagList = {}
+local recipeIndex, spellIndex = {}, {}
 EC.EnchanterTagsCompiled = {}
 -- Scans the users known recipes and stores them
 -- Additionally it also stores the recipes clickable link, that will be used when messaging the user (for those people asks what are the mats?)
@@ -127,17 +112,17 @@ EC.EnchanterTagsCompiled = {}
 -- plain-text materials list built from the reagent API (see below), which
 -- doesn't depend on the same caching quirk, so mats still get whispered
 -- correctly even without a clickable formula link.
-local function GetReagentData(index, reagentIndex)
-	if type(GetCraftReagentItemLink) ~= "function" then
+local function GetReagentData(api,index, reagentIndex)
+	if type(api.reagentLink) ~= "function" then
 		return nil, nil
 	end
 
-	local ok, itemLink = pcall(GetCraftReagentItemLink, index, reagentIndex)
+	local ok, itemLink = pcall(api.reagentLink, index, reagentIndex)
 	if not ok or type(itemLink) ~= "string" or itemLink == "" then
 		return nil, nil
 	end
 
-	local itemID = tonumber(itemLink:match("|Hitem:(%d+)"))
+	local itemID = tonumber(itemLink:match("|Hitem:(%d+)") or "")
 	local itemName
 
 	if itemID and C_Item and type(C_Item.GetItemNameByID) == "function" then
@@ -159,12 +144,12 @@ local function GetReagentData(index, reagentIndex)
 	return itemName, itemLink
 end
 
-local function BuildReagentText(index)
-	if type(GetCraftNumReagents) ~= "function" or type(GetCraftReagentInfo) ~= "function" then
+local function BuildReagentText(api,index)
+	if type(api.reagents) ~= "function" or type(api.reagent) ~= "function" then
 		return nil, nil, false
 	end
 
-	local ok, numReagents = pcall(GetCraftNumReagents, index)
+	local ok, numReagents = pcall(api.reagents, index)
 	if not ok or not numReagents or numReagents == 0 then
 		return nil, nil, false
 	end
@@ -174,12 +159,12 @@ local function BuildReagentText(index)
 	local pending = false
 
 	for reagentIndex = 1, numReagents do
-		-- GetCraftReagentInfo supplies the reagent name/count even when the
+		-- api.reagent supplies the reagent name/count even when the
 		-- clickable item link is not cached yet. Never make the mats list
-		-- depend on GetCraftReagentItemLink succeeding.
-		local okReagent, apiName, _, numRequired = pcall(GetCraftReagentInfo, index, reagentIndex)
+		-- depend on api.reagentLink succeeding.
+		local okReagent, apiName, _, numRequired = pcall(api.reagent, index, reagentIndex)
 		if okReagent and type(apiName) == "string" and apiName ~= "" then
-			local linkedName, reagentLink = GetReagentData(index, reagentIndex)
+			local linkedName, reagentLink = GetReagentData(api,index, reagentIndex)
 			local reagentName = linkedName or apiName
 			local amount = tonumber(numRequired) or 0
 			local plainPart = amount > 0 and (amount .. "x " .. reagentName) or reagentName
@@ -209,101 +194,92 @@ local function BuildReagentText(index)
 	return table.concat(plainParts, ", "), table.concat(linkedParts, ", "), pending
 end
 
-local function TryForceCraftSelect(index)
-	if type(CraftFrame_SelectCraft) == "function" then
-		if pcall(CraftFrame_SelectCraft, index) then return end
-	end
-	if type(CraftFrame_SetSelection) == "function" then
-		if pcall(CraftFrame_SetSelection, index) then return end
-	end
-	if CraftFrame and type(CraftFrame_Update) == "function" then
-		pcall(function()
-			CraftFrame.selectedSkill = index
-			CraftFrame_Update()
-		end)
-	end
-	if type(GetCraftItemLink) == "function" then
-		pcall(GetCraftItemLink, index)
-	end
-end
-
 local function IsClickableEnchantLink(link)
 	-- A real clickable enchant/formula link contains an enchant hyperlink payload, e.g.
 	-- |cffffffff|Henchant:20024|h[Enchant Boots - Spirit]|h|r
-	return type(link) == "string" and link:find("|Henchant:", 1, true) ~= nil and link:find("|h", 1, true) ~= nil
+	return type(link) == "string" and (link:find("|Henchant:%d+") or link:find("|Hspell:%d+")) and link:find("|h", 1, true) ~= nil
 end
 
-local function GetClickableCraftLink(index)
-	-- Classic Era exposes both APIs. GetCraftRecipeLink() is the obvious choice,
-	-- but on some 1.15.x clients it can return nil while GetCraftItemLink() still
-	-- returns the same clickable enchantLink. Only accept an actual enchant hyperlink.
-	local link
-	if type(GetCraftRecipeLink) == "function" then
-		local ok, value = pcall(GetCraftRecipeLink, index)
-		if ok and IsClickableEnchantLink(value) then link = value end
-	end
-	if not link and type(GetCraftItemLink) == "function" then
-		local ok, value = pcall(GetCraftItemLink, index)
-		if ok and IsClickableEnchantLink(value) then link = value end
-	end
-	return link
+-- Resolve APIs at scan time since profession UI modules load on demand.
+local function Read(fn, ...)
+    if type(fn) ~= "function" then return end
+    local ok, a, b, c, d, e = pcall(fn, ...)
+    if ok then return a, b, c, d, e end
 end
 
-local function ScanCraftLinksOnce(verbose)
-	local stillPending = false -- recipes that might just need more time
-	local linkless = {}        -- recipes for which neither Classic API produced a real enchant hyperlink
-
-	for i = 1, GetNumCrafts(), 1 do
-		local craftName = GetCraftInfo(i)
-		local tag = EC.RecipeTags["enGB"][craftName]
-		if tag ~= nil then
-			local link = GetClickableCraftLink(i)
-			if not link then
-				TryForceCraftSelect(i)
-				link = GetClickableCraftLink(i)
-			end
-			EC.DBChar.RecipeList[craftName] = tag
-			local reagentText, reagentLinks, reagentPending = BuildReagentText(i)
-			if reagentText then
-				EC.DBChar.RecipeMats[craftName] = reagentText
-			else
-				EC.DBChar.RecipeMats[craftName] = nil
-			end
-			if reagentLinks then
-				EC.DBChar.RecipeMatsLinks[craftName] = reagentLinks
-			else
-				EC.DBChar.RecipeMatsLinks[craftName] = nil
-			end
-			if reagentPending then
-				stillPending = true
-			end
-			if link then
-				EC.DBChar.RecipeLinks[craftName] = link
-			else
-				stillPending = true
-				table.insert(linkless, craftName)
-			end
-		end
-	end
-
-	if verbose and #linkless > 0 then
-		print(string.format("|cFF00CCFF Enchanter debug:|r %d total crafts, %d without a clickable link.", GetNumCrafts(), #linkless))
-		print("|cFF00CCFF Enchanter debug:|r no link: " .. table.concat(linkless, ", "))
-	end
-
-	return stillPending, linkless
+local function Profession(trade)
+    local prefix = trade and "TradeSkill" or "Craft"
+    local function api(suffix) return _G["Get"..prefix..suffix] end
+    local count = Read(_G["GetNum"..prefix.."s"])
+    if type(count) ~= "number" or count < 1 then return end
+    if trade and (Read(IsTradeSkillLinked) or Read(IsTradeSkillGuild)) then return end
+    local line = Read(api(trade and "Line" or "DisplaySkillLine"))
+    if type(line) == "string" and line ~= "" and not line:lower():find("enchanting",1,true) then return end
+    return {
+        count=count, trade=trade, info=api("Info"), link=api("RecipeLink"),
+        item=api("ItemLink"), description=api("Description"), reagents=api("NumReagents"),
+        reagent=api("ReagentInfo"), reagentLink=api("ReagentItemLink"),
+    }
 end
 
-local function FinishScan(linkless)
-	if not EC.ScanPending then return end -- already finished
-	EC.ScanPending = false
+local function ReadRecipes(api,cache)
+    if not api then return end
+    local data = {RecipeList={}, RecipeLinks={}, RecipeMats={}, RecipeMatsLinks={}, NumericTags={}}
+    local missing, pending, n = {}, false, 0
+    for i=1,api.count do
+        local name, second, third, fourth, fifth = Read(api.info,i)
+        if type(name) ~= "string" or name == "" then return end
+        local kind = api.trade and second or third
+        if kind == "header" or kind == "subheader" then
+            if (api.trade and fourth == false) or (not api.trade and fifth == false) then return end
+        elseif type(name) == "string" and name:match("^Enchant .- %- .+") then
+            n = n + 1
+            data.RecipeList[name] = true
+            local row = cache[name]
+            if not row then row = {}; cache[name] = row end
+            local link = row.link or Read(api.link,i)
+            if not IsClickableEnchantLink(link) then link = Read(api.item,i) end
+            if IsClickableEnchantLink(link) then row.link = link; data.RecipeLinks[name] = link
+            else table.insert(missing,name) end
+            if not row.ready then
+                local plain, linked, retry = BuildReagentText(api,i)
+                if plain then row.plain, row.linked = plain, linked end
+                row.ready = plain and not retry
+            end
+            data.RecipeMats[name], data.RecipeMatsLinks[name] = row.plain, row.linked
+            pending = pending or not row.ready
+            if row.numeric == nil then
+                local desc = Read(api.description,i)
+                if type(desc) == "string" and desc ~= "" then
+                    row.numeric = EC.NumericAliases(name,desc) or false
+                end
+            end
+            data.NumericTags[name] = row.numeric
+        end
+    end
+    if n > 0 then return data, missing, pending or #missing > 0, n end
+end
 
-	-- Restore whatever recipe was actually selected before we started
-	-- force-selecting rows to coax their link data loose.
-	if EC.PreScanSelection then
-		TryForceCraftSelect(EC.PreScanSelection)
-		EC.PreScanSelection = nil
-	end
+local function FinishScan(data,linkless)
+    EC.ScanPending = false
+    EC.PreScanRecipeList = EC.DBChar.RecipeList
+    local discovered = 0
+    for name in pairs(data.RecipeList) do
+        if EC.RegisterEnchant(name) then discovered = discovered + 1 end
+        data.RecipeList[name] = true
+        if not data.RecipeMats[name] and EC.DBChar.RecipeMats then
+            data.RecipeMats[name] = EC.DBChar.RecipeMats[name]
+            data.RecipeMatsLinks[name] = EC.DBChar.RecipeMatsLinks[name]
+        end
+        if data.NumericTags[name] == nil then
+            data.NumericTags[name] = (EC.DBChar.NumericTags or {})[name]
+        elseif data.NumericTags[name] == false then data.NumericTags[name] = nil end
+    end
+    if discovered > 0 then EC.MergeDefaultCustomTags(true) end
+    for field, value in pairs(data) do EC.DBChar[field] = value end
+    if discovered > 0 then
+        if EC.RefreshRecipeFields then EC.RefreshRecipeFields() end
+    end
 
 	-- Summarise the scan instead of dumping every recipe/linkless recipe into chat.
 	local totalCount, newCount, removedCount = 0, 0, 0
@@ -348,95 +324,43 @@ local function FinishScan(linkless)
 	EC.PreScanRecipeData = nil
 end
 
-local function PollScan(attemptsLeft)
-	if not EC.ScanPending then return end
-
-	local stillPending, linkless = false, {}
-	if GetNumCrafts() > 0 then
-		stillPending, linkless = ScanCraftLinksOnce()
-	end
-
-	if not stillPending then
-		FinishScan(linkless)
-		return
-	end
-
-	if attemptsLeft > 0 then
-		C_Timer.After(0.5, function() PollScan(attemptsLeft - 1) end)
-	else
-		FinishScan(linkless) -- give up waiting on the stragglers, but still complete successfully
-	end
-end
-
-local function CheckScan()
-	if not EC.ScanPending then return end
-	if GetNumCrafts() == 0 then return end
-	local stillPending, linkless = ScanCraftLinksOnce()
-	if not stillPending then
-		FinishScan(linkless)
-	end
-end
-
-local function Event_CRAFT_SHOW()
-	if EC.ScanPending and not EC.ScanStarted then
-		EC.ScanStarted = true
-		PollScan(6) -- ~3 seconds of polling for any recipes that just need a moment
-	end
-end
-
-local function Event_GET_ITEM_INFO_RECEIVED()
-	CheckScan() -- data just arrived; check if that was the last piece we needed
-end
-
 function EC.GetItems()
-	-- Snapshot the previous scan so the completion message can report genuinely new enchants.
-	EC.PreScanRecipeList = {}
-	for recipe in pairs(EC.DBChar.RecipeList or {}) do
-		EC.PreScanRecipeList[recipe] = true
-	end
-	-- Keep a complete snapshot until the scan succeeds. If Enchanting fails to
-	-- open, we restore the previous working scan instead of leaving the addon
-	-- with an empty recipe database.
-	EC.PreScanRecipeData = {
-		RecipeList = EC.DBChar.RecipeList,
-		RecipeLinks = EC.DBChar.RecipeLinks,
-		RecipeMats = EC.DBChar.RecipeMats,
-		RecipeMatsLinks = EC.DBChar.RecipeMatsLinks,
-	}
-
-	EC.DBChar.RecipeList = {}
-	EC.DBChar.RecipeLinks = {}
-	EC.DBChar.RecipeMats = {}
-	EC.DBChar.RecipeMatsLinks = {}
-	EC.ScanPending = true
-	EC.ScanStarted = false
-	EC.PreScanSelection = (CraftFrame and CraftFrame.selectedSkill) or nil
-
-	CastSpellByName("Enchanting")
-
-	-- Covers the case where the Enchanting window is already open, since
-	-- CRAFT_SHOW won't fire again for a window that's not re-opening.
-	if GetNumCrafts() > 0 then
-		EC.ScanStarted = true
-		PollScan(6)
-	end
-
-	-- Safety net: if the window never opens at all (e.g. cast failed),
-	-- CRAFT_SHOW never fires and nothing above would ever report back.
-	C_Timer.After(8, function()
-		if EC.ScanPending then
-			EC.ScanPending = false
-			if EC.PreScanRecipeData then
-				EC.DBChar.RecipeList = EC.PreScanRecipeData.RecipeList or {}
-				EC.DBChar.RecipeLinks = EC.PreScanRecipeData.RecipeLinks or {}
-				EC.DBChar.RecipeMats = EC.PreScanRecipeData.RecipeMats or {}
-				EC.DBChar.RecipeMatsLinks = EC.PreScanRecipeData.RecipeMatsLinks or {}
-			end
-			EC.PreScanRecipeData = nil
-			EC.PreScanRecipeList = nil
-			print("|cFFFF1C1C Enchanter:|r couldn't detect the Enchanting window opening. Previous scan preserved; make sure Enchanting is open and run /ec scan again.")
-		end
-	end)
+    if EC.ScanPending then return end
+    EC.ScanPending = true
+    if not Profession(false) and not Profession(true) and type(CastSpellByName) == "function"
+        and not (InCombatLockdown and InCombatLockdown()) then
+        pcall(CastSpellByName,"Enchanting")
+    end
+    local attempts, previous, cache = 0, nil, {}
+    local poll
+    local function scanStep()
+        attempts = attempts + 1
+        local data, missing, retry, count = ReadRecipes(Profession(false),cache)
+        if not data then data, missing, retry, count = ReadRecipes(Profession(true),cache) end
+        local stable = data and previous and previous.count == count
+        if stable then
+            for name in pairs(data.RecipeList) do
+                if not previous.list[name] then stable = false; break end
+            end
+        end
+        if stable and (not retry or attempts >= 9) then
+            FinishScan(data,missing)
+        elseif attempts < 16 then
+            previous = data and {count=count,list=data.RecipeList}
+            C_Timer.After(0.4,poll)
+        else
+            EC.ScanPending = false
+            print("|cFFFFD100Enchanter:|r No stable enchant list. Previous scan preserved. Open Enchanting, clear filters, expand categories and run /ec scan.")
+        end
+    end
+    function poll()
+        local ok,reason = pcall(scanStep)
+        if not ok then
+            EC.ScanPending = false
+            print("Enchanter scan stopped: "..tostring(reason))
+        end
+    end
+    poll()
 end
 
 function EC.StartListening(showMessage)
@@ -444,7 +368,14 @@ function EC.StartListening(showMessage)
 	if showMessage ~= false then print("|cFFFFD100Enchanter:|r Started - listening for enchant requests.") end
 end
 
+local function CancelResponses()
+    wipe(EC.PlayerList)
+    wipe(EC.PendingLfWhispers)
+    wipe(EC.LfRecipeList)
+end
+
 function EC.StopListening(showMessage)
+    CancelResponses()
 	EC.DBChar.Stop = true
 	if showMessage ~= false then print("|cFFFFD100Enchanter:|r Paused - automatic request matching stopped.") end
 end
@@ -456,33 +387,47 @@ end
 function EC.Init()
 
 	-- Initalize options
-	if not EnchanterDB then EnchanterDB = {} end -- fresh DB
-	if not EnchanterDBChar then EnchanterDBChar = {} end -- fresh DB
+	if type(EnchanterDB) ~= "table" then EnchanterDB = {} end -- fresh DB
+	if type(EnchanterDBChar) ~= "table" then EnchanterDBChar = {} end -- fresh DB
 	
 	EC.DB=EnchanterDB
 	EC.DBChar=EnchanterDBChar
 
 	-- Initialize DB Variables if not set
-	if not EC.DBChar.RecipeList then EC.DBChar.RecipeList = {} end
-	if not EC.DBChar.RecipeLinks then EC.DBChar.RecipeLinks = {} end
-	if not EC.DBChar.RecipeMats then EC.DBChar.RecipeMats = {} end
-	if not EC.DBChar.RecipeMatsLinks then EC.DBChar.RecipeMatsLinks = {} end
-	if not EC.DB.Custom then EC.DB.Custom={} end
-	if not EC.DBChar.Stop then EC.DBChar.Stop = false end
+	if type(EC.DBChar.RecipeList) ~= "table" then EC.DBChar.RecipeList = {} end
+	if type(EC.DBChar.RecipeLinks) ~= "table" then EC.DBChar.RecipeLinks = {} end
+	if type(EC.DBChar.RecipeMats) ~= "table" then EC.DBChar.RecipeMats = {} end
+	if type(EC.DBChar.RecipeMatsLinks) ~= "table" then EC.DBChar.RecipeMatsLinks = {} end
+	if type(EC.DB.Custom) ~= "table" then EC.DB.Custom={} end
+	for _,field in ipairs({"RecipeLinks","RecipeMats","RecipeMatsLinks"}) do
+        for key,value in pairs(EC.DBChar[field]) do
+            if type(value) ~= "string" then EC.DBChar[field][key] = nil end
+        end
+    end
+    if type(EC.DBChar.NumericTags) ~= "table" then EC.DBChar.NumericTags = {} end
+    EC.DBChar.Stop = EC.DBChar.Stop == true
 	if not EC.DBChar.Debug then EC.DBChar.Debug = false end
 	EnsureEarningsDB()
 	EC.SessionGold = EC.DBChar.Earnings.Current.Gold or 0
 	EC.SessionTrades = EC.DBChar.Earnings.Current.Trades or 0
 
 	EC.Tool.SlashCommand({"/ec", "/enchanter", "/e"},{
-		{"scan","MUST BE RAN PRIOR TO /ec start. Scans and stores your enchanting recipes for request matching. NOTE: You need to rerun this when you learn new recipes",function()
+		{"test","Preview recipe matches locally with /ec test <request>",function() print("/ec test <request>") end},
+        {"recipes","Show scanned recipes",function()
+            local names = {}
+            for name in pairs(EC.DBChar.RecipeList) do table.insert(names,name) end
+            table.sort(names)
+            print("Enchanter - "..#names.." recipes")
+            for _,name in ipairs(names) do print(EC.DBChar.RecipeLinks[name] or name) end
+        end},
+        {"scan","MUST BE RAN PRIOR TO /ec start. Scans and stores your enchanting recipes for request matching. NOTE: You need to rerun this when you learn new recipes",function()
 			EC.GetItems()
 			end},
 		{{"stop", "pause"},"Pauses addon",function() EC.StopListening(true) end},
 		{"start","Starts the addon. It will begin parsing chat looking for requests",function() EC.StartListening(true) end},
 		{{"default", "reset"},"Resets everything to default values",function()
 			EC.Default()
-			EC.UpdateTags()
+			
 			print("Reset complete")
 		end},
 		{{"config","setup","options"},"Settings",function()
@@ -491,6 +436,7 @@ function EC.Init()
 			end
 		end,1},
 		{"debug","Enables/Disabled debug messages",function()
+            CancelResponses()
 			if EC.DBChar.Debug== true then
 				EC.DBChar.Debug = false
 				print("Debug mode is now off")
@@ -519,7 +465,18 @@ function EC.Init()
 		{{"about", "usage"},"You need to first run /ec scan this will store your known recipes and will be parsing chat for them (only need to do it 1 time or if you learned new recipes) after run /e start to start looking for requests"},
 	})
 
-	EC.OptionsInit()
+    -- Preserve repeated words in multi-recipe requests (Tool.Split de-duplicates).
+    local dispatch = SlashCmdList[TOCNAME]
+    SlashCmdList[TOCNAME] = function(msg,...)
+        local query = msg:match("^test%s+(.+)$")
+        if query then return EC.Preview(query) end
+        return dispatch(msg,...)
+    end
+    for name in pairs(EC.DBChar.RecipeList) do
+        if type(name) == "string" then EC.RegisterEnchant(name); EC.DBChar.RecipeList[name]=true
+        else EC.DBChar.RecipeList[name]=nil end
+    end
+    EC.OptionsInit()
 	EC.InitPatterns()
 	if EC.InitMinimap then EC.InitMinimap() end
 	EC.Initialized = true
@@ -531,7 +488,7 @@ function EC.Init()
 		return ""
 	end
 
-	print("|cFFFF1C1C Loaded: " .. (safeMeta("Title") or TOCNAME) .. " " .. (safeMeta("Version") or "") .. " by " .. (safeMeta("Author") or ""))
+	print("|cFFFF1C1C Loaded: " .. (safeMeta("Title") or TOCNAME) .. " " .. (safeMeta("Version") or "") .. " (" .. EC.Client .. ") by " .. (safeMeta("Author") or ""))
 end
 
 local function TrimText(value)
@@ -586,9 +543,7 @@ function EC.InitPatterns()
 	-- patterns so custom text containing %, [, -, etc. can never break matching.
 	wipe(EC.PrefixTagsCompiled)
 	wipe(EC.BlacklistCompiled)
-	wipe(EC.RecipeTagsMap)
-	wipe(EC.RecipeTagList)
-	wipe(EC.AllRecipeTagList)
+	recipeIndex, spellIndex = {}, {}
 	wipe(EC.EnchanterTagsCompiled)
 	wipe(EC.ManualRejectPhrasesCompiled)
 
@@ -620,72 +575,54 @@ function EC.InitPatterns()
 		end
 	end
 
-	-- Build a separate alias list from every configured Classic recipe, not just
-	-- recipes known by this character.  Without this, a specific request for an
-	-- unknown enchant (for example +55 healing) can fall through to the generic
-	-- "LF enchanter" response and incorrectly ask the player what they need.
-	local allSeen = {}
-	for recipeName in pairs((EC.DefaultRecipeTags and EC.DefaultRecipeTags.enGB) or {}) do
-		local aliases = EC.DB.Custom and EC.DB.Custom[recipeName]
-		local tags = EC.Tool.Split(tostring(aliases or ""):lower(), ",")
-		for _, tag in pairs(tags) do
-			tag = TrimText(tag)
-			if tag then
-				tag = NormalizeRecipeMatchText(tag)
-				if tag ~= "" and not allSeen[tag] then
-					allSeen[tag] = true
-					table.insert(EC.AllRecipeTagList, tag)
-				end
-			end
-		end
-	end
-	table.sort(EC.AllRecipeTagList, function(a, b)
-		if #a == #b then return a < b end
-		return #a > #b
-	end)
-
-	for recipe, storedTags in pairs(EC.DBChar.RecipeList or {}) do
-		-- RecipeList tells us which enchants this character actually knows, but its
-		-- stored alias table can be stale after an addon update. Always compile the
-		-- CURRENT aliases from Options/DB.Custom for known recipes. This is important
-		-- for multi-enchant requests where one alias may have been added after the
-		-- player's last /ec scan (for example "+7 agi gloves and minor speed").
-		local tags = nil
-		if EC.DB.Custom and type(EC.DB.Custom[recipe]) == "string" and EC.DB.Custom[recipe] ~= "" then
-			tags = EC.Tool.Split(EC.DB.Custom[recipe]:lower(), ",")
-		elseif type(storedTags) == "table" then
-			tags = storedTags
-		end
-
-		if type(tags) == "table" then
-			for _, tag in pairs(tags) do
-				tag = TrimText(tag)
-				if tag then
-					tag = NormalizeRecipeMatchText(tag)
-					if tag ~= "" then
-						if not EC.RecipeTagsMap[tag] then
-							EC.RecipeTagsMap[tag] = {}
-							table.insert(EC.RecipeTagList, tag)
-						end
-						-- Avoid duplicate recipe entries when two configured aliases normalize
-						-- to the same literal phrase (e.g. punctuation-only variants).
-						local alreadyMapped = false
-						for _, mappedRecipe in ipairs(EC.RecipeTagsMap[tag]) do
-							if mappedRecipe == recipe then alreadyMapped = true break end
-						end
-						if not alreadyMapped then table.insert(EC.RecipeTagsMap[tag], recipe) end
-					end
-				end
-			end
-		end
-	end
-
-	-- Longer phrases first makes debug output/matches deterministic and avoids a
-	-- short alias winning simply because pairs() happened to enumerate it first.
-	table.sort(EC.RecipeTagList, function(a, b)
-		if #a == #b then return a < b end
-		return #a > #b
-	end)
+    -- A word trie includes unknown enchants so a more specific request
+    -- cannot fall through to an available lower rank or a generic prompt.
+    local function index(recipe, alias, known)
+        local normalized = NormalizeRecipeMatchText(alias)
+        if normalized == "" then return end
+        local node = recipeIndex
+        for word in normalized:gmatch("%S+") do
+            if not node[word] then node[word] = {} end
+            node = node[word]
+        end
+        node[1] = normalized
+        if known then
+            node[2] = node[2] or {}
+            node[2][recipe] = true
+        end
+    end
+    for recipe, defaults in pairs(EC.DefaultRecipeTags.enGB) do
+        local known = EC.DBChar.RecipeList[recipe]
+        local aliases = EC.DB.Custom[recipe]
+        local extra = known and (EC.DBChar.NumericTags or {})[recipe]
+        local amount = type(extra) == "table" and type(extra[1]) == "string" and extra[1]:match("^(%d+)")
+        local function configured(tag)
+            -- Keep custom aliases, but suppress shipped Classic amounts that
+            -- conflict with the stat value read from this character's recipe.
+            local numeric = amount and tag:match("^%s*%+?(%d+)%s")
+            if numeric and numeric ~= amount then
+                for _,base in ipairs(defaults) do
+                    if base == tag:lower() then index(recipe,tag,false); return end
+                end
+            end
+            index(recipe,tag,known)
+        end
+        if type(aliases) == "string" and aliases:find("%S") then
+            for tag in aliases:gmatch("[^,]+") do configured(tag) end
+        else
+            for _, tag in ipairs(defaults) do configured(tag) end
+        end
+        if known then
+            if type(extra) == "table" then
+                for _,tag in ipairs(extra) do index(recipe,tag,true) end
+            end
+            local link = (EC.DBChar.RecipeLinks or {})[recipe]
+            if type(link) == "string" then
+                local id = link:match("|Henchant:(%d+)") or link:match("|Hspell:(%d+)")
+                if id then spellIndex[tonumber(id)] = recipe end
+            end
+        end
+    end
 end
 
 local function IsWordChar(ch)
@@ -718,54 +655,27 @@ end
 -- who knows "Strength bracer" must NOT treat "+9 strength to bracer" as
 -- that lower enchant. The +9 request belongs to Superior Strength and should
 -- only match its explicit numeric alias if the character actually knows it.
-local function ContainsRecipeTag(text, tag)
-	if type(text) ~= "string" or type(tag) ~= "string" or tag == "" then return false end
-	local from = 1
-	while true do
-		local first, last = text:find(tag, from, true)
-		if not first then return false end
-
-		local leftOK = true
-		local rightOK = true
-		if IsWordChar(tag:sub(1, 1)) and first > 1 then
-			leftOK = not IsWordChar(text:sub(first - 1, first - 1))
-		end
-		if IsWordChar(tag:sub(-1)) and last < #text then
-			rightOK = not IsWordChar(text:sub(last + 1, last + 1))
-		end
-
-		if leftOK and rightOK then
-			-- Normalization turns +9 into the token "9". If this alias has no
-			-- number but the immediately preceding token is numeric, this is a
-			-- more-specific numeric request, not a match for the generic alias.
-			if not tag:find("%d") then
-				local before = text:sub(1, first - 1)
-				local previous = before:match("(%S+)%s*$")
-				if previous and previous:match("^%d+$") then
-					from = first + 1
-				else
-					return true
-				end
-			else
-				return true
-			end
-		end
-		from = first + 1
-	end
+local ranks = {minor=true,lesser=true,greater=true,major=true,superior=true,
+    excellent=true,mighty=true,powerful=true,exceptional=true}
+local function InviteCustomer(name)
+    if EC.DBChar.Debug or EC.DBChar.Stop then return end
+    local invite = (C_PartyInfo and C_PartyInfo.InviteUnit) or InviteUnit
+    if invite and not pcall(invite,name) then print("Enchanter invite failed.") end
 end
 
-
 local function SendWhisper(message, playerName)
+    if EC.DBChar.Debug or EC.DBChar.Stop then return false end
 	if type(message) ~= "string" or message == "" then return end
 	if type(playerName) ~= "string" or playerName == "" then return end
 
-	if C_ChatInfo and C_ChatInfo.SendChatMessage then
-		C_ChatInfo.SendChatMessage(message, "WHISPER", nil, playerName)
-	elseif SendChatMessage then
-		SendChatMessage(message, "WHISPER", nil, playerName)
-	else
-		print("|cFFFF1C1CEnchanter:|r Unable to send whisper; chat API unavailable.")
-	end
+    local send = (C_ChatInfo and C_ChatInfo.SendChatMessage) or SendChatMessage
+    if not send or #message > 255 or message:find("[\r\n]") then
+        print("|cFFFFD100Enchanter:|r Cannot send whisper. Check the message length and chat API.")
+        return false
+    end
+    local ok = pcall(send,message,"WHISPER",nil,playerName)
+    if not ok then print("|cFFFFD100Enchanter:|r Whisper failed.") end
+    return ok
 end
 
 local function NormalizePlayerName(name)
@@ -777,8 +687,9 @@ local function IsBlacklistedPlayer(name)
 	local normalizedName = NormalizePlayerName(name)
 	if normalizedName == "" then return false end
 
-	local baseName = normalizedName:match("^([^%-]+)") or normalizedName
-	for _, blockedName in ipairs(EC.BlacklistCompiled) do
+	
+	local baseName = not EC.IsForever and normalizedName:match("^([^%-]+)%-")
+    for _, blockedName in ipairs(EC.BlacklistCompiled) do
 		if normalizedName == blockedName or baseName == blockedName then
 			return true
 		end
@@ -823,7 +734,8 @@ local function ApplyManualRejectCooldown(name)
 	local minutes = tonumber(EC.DB.ManualRejectCooldownMinutes) or 5
 	minutes = math.max(0, minutes)
 	if minutes <= 0 then return end
-	EC.ManualRejectCooldowns[key] = GetTime() + (minutes * 60)
+	EC.PlayerList[name] = nil
+    EC.ManualRejectCooldowns[key] = GetTime() + (minutes * 60)
 	-- The pending follow-up is finished once the enchanter manually declines it.
 	EC.PendingLfWhispers[key] = nil
 	if EC.DBChar.Debug == true then
@@ -836,15 +748,6 @@ local function IsGenericEnchantRequest(message)
 	local normalized = message:lower()
 	for _, phrase in ipairs(EC.EnchanterTagsCompiled or {}) do
 		if ContainsLiteralTag(normalized, phrase) then return true end
-	end
-	return false
-end
-
-local function HasSpecificEnchantAlias(message)
-	local normalized = NormalizeRecipeMatchText(message or "")
-	if normalized == "" then return false end
-	for _, tag in ipairs(EC.AllRecipeTagList or {}) do
-		if ContainsLiteralTag(normalized, tag) then return true end
 	end
 	return false
 end
@@ -885,34 +788,50 @@ local function TakePendingLfWhisper(name)
 end
 
 local function FindKnownRecipeMatches(message)
-	local matches = {}
-	local matchCount = 0
-	local recipeMatchText = NormalizeRecipeMatchText(message or "")
-
-	for _, tag in ipairs(EC.RecipeTagList) do
-		if ContainsRecipeTag(recipeMatchText, tag) then
-			local recipes = EC.RecipeTagsMap[tag]
-			if recipes then
-				for _, recipe in ipairs(recipes) do
-					if not matches[recipe] then
-						matches[recipe] = tag
-						matchCount = matchCount + 1
-					end
-				end
-			end
-		end
-	end
-
-	return matches, matchCount
+    local matches, count, specific = {}, 0, false
+    local words = {}
+    for word in NormalizeRecipeMatchText(message):gmatch("%S+") do words[#words+1] = word end
+    local i = 1
+    while i <= #words do
+        local node, best, last = recipeIndex, nil, i
+        for j = i, #words do
+            node = node[words[j]]
+            if not node then break end
+            if node[1] then best, last = node, j end
+        end
+        if best then
+            specific = true
+            local prev = words[i-1]
+            if best[2] and not ranks[prev] and
+                (not prev or not prev:match("^%d+$") or best[1]:find("%d")) then
+                for recipe in pairs(best[2]) do
+                    if not matches[recipe] then
+                        matches[recipe] = best[1]
+                        count = count + 1
+                    end
+                end
+            end
+        end
+        i = last + 1
+    end
+    return matches, count, specific
 end
 
+function EC.Preview(query)
+    local matches, count = FindKnownRecipeMatches(query)
+    print("|cFFFFD100Enchanter preview|r - "..count.." known enchant(s)")
+    for name in pairs(matches) do
+        print((EC.DBChar.RecipeLinks[name] or name).." - "..(EC.DBChar.RecipeMats[name] or "Materials unavailable"))
+    end
+    return count
+end
 
 local function SendRecipeResponse(name, recipeName)
 	local recipeDisplay = EC.DBChar.RecipeLinks[recipeName] or recipeName
 	local linkedMats = EC.DBChar.RecipeMatsLinks and EC.DBChar.RecipeMatsLinks[recipeName]
 	local plainMats = EC.DBChar.RecipeMats and EC.DBChar.RecipeMats[recipeName]
 
-	if linkedMats and linkedMats ~= "" then
+	if linkedMats and linkedMats ~= "" and #linkedMats <= 234 then
 		local combinedMessage = EC.DB.MsgPrefix .. recipeDisplay .. " - Mats: " .. linkedMats
 
 		-- Hyperlinks are much longer internally than their visible text.
@@ -926,7 +845,13 @@ local function SendRecipeResponse(name, recipeName)
 	end
 
 	if plainMats and plainMats ~= "" then
-		SendWhisper(EC.DB.MsgPrefix .. recipeDisplay .. " - Mats: " .. plainMats, name)
+		local intro = EC.DB.MsgPrefix .. recipeDisplay
+        if #intro + #plainMats + 9 <= 240 then
+            SendWhisper(intro .. " - Mats: " .. plainMats, name)
+        else
+            SendWhisper(intro,name)
+            SendWhisper("Mats: "..plainMats,name)
+        end
 		return
 	end
 
@@ -980,33 +905,16 @@ function EC.ParseMessage(msg, name)
 	end
 
 	if isRequestValid == false then return end
-	local shouldInvite = false
-	local recipeMatchText = NormalizeRecipeMatchText(msgParse)
-	-- use precomputed tag list/map for faster lookup
-	-- iterate over every known tag rather than scanning each recipe
-	for _, tag in ipairs(EC.RecipeTagList) do
-		if ContainsRecipeTag(recipeMatchText, tag) then
-			local recipes = EC.RecipeTagsMap[tag]
-			if recipes then
-				if not EC.LfRecipeList[name] then EC.LfRecipeList[name] = {} end
-				for _, recipe in ipairs(recipes) do
-					if EC.DBChar.Debug == true then
-						print("User should be invited for msg: " .. msg)
-						print("Due to tag: " .. tag .. " -> recipe " .. tostring(recipe))
-					end
-					shouldInvite = true
-					EC.LfRecipeList[name][recipe] = tag
-				end
-
-			end
-		end
-	end
-	
-	if shouldInvite == true then
-		-- This check is in case there is a bug and it wrongly matches we don't continue spamming invite to the same user every time they post
+	local matches, count, hasSpecificEnchant = FindKnownRecipeMatches(msgParse)
+    if count > 0 then
+        EC.LfRecipeList[name] = matches
+        if EC.DBChar.Debug then
+            for recipe,tag in pairs(matches) do print("Matched "..tag.." -> "..recipe) end
+        end
+        -- This check is in case there is a bug and it wrongly matches we don't continue spamming invite to the same user every time they post
 		if not HasRecentResponse(name) then 
 			if EC.DBChar.Debug == true then
-				print("Inviting Player: " .. name .. " for request: " .. msg)
+				print("Request from " .. name .. ": " .. msg)
 			end
 
 			MarkPlayerResponded(name)
@@ -1021,23 +929,25 @@ function EC.ParseMessage(msg, name)
 						if EC.Initialized
 							and not EC.DBChar.Stop
 							and EC.DB.AutoInvite
-							and EC.PlayerList[name] == responseStamp then
-							C_PartyInfo.InviteUnit(name)
+							and not EC.DBChar.Debug and not IsBlacklistedPlayer(name)
+                    and EC.PlayerList[name] == responseStamp then
+							InviteCustomer(name)
 						end
 					end)
 				end
 			else
-				print("Debug mode: suppressed Invite and Whisper to " .. name)
+				EC.LfRecipeList[name] = nil
+                print("Debug mode: suppressed Invite and Whisper to " .. name)
 			end
 		else
 			-- Due to the laziness of keeping the whole recipe storage thing, this is an optimization to clear it for users that have already been invited
 			EC.LfRecipeList[name] = nil
 		end
-	elseif EC.DB.WhisperLfRequests and isRequestValid and not HasRecentResponse(name) then
+	elseif isGenericEnchantRequest and EC.DB.WhisperLfRequests and not EC.DBChar.Debug and not HasRecentResponse(name) then
 		-- A message can contain both a generic phrase ("LF enchanter") and a
 		-- specific enchant alias. If the specific enchant is not known, do not
 		-- fall back to the generic "what do you need?" whisper.
-		local hasSpecificEnchant = HasSpecificEnchantAlias(msgParse)
+		
 		if hasSpecificEnchant then
 			if EC.DBChar.Debug == true then
 				print("Ignoring specific enchant request for an unknown recipe from " .. name .. ": " .. msg)
@@ -1053,9 +963,9 @@ function EC.ParseMessage(msg, name)
 				if EC.Initialized
 					and not EC.DBChar.Stop
 					and EC.DB.WhisperLfRequests
-					and EC.PlayerList[name] == responseStamp then
-					SendWhisper(EC.DB.LfWhisperMsg, name)
-					MarkPendingLfWhisper(name)
+					and not EC.DBChar.Debug and not IsBlacklistedPlayer(name)
+                    and EC.PlayerList[name] == responseStamp then
+					if SendWhisper(EC.DB.LfWhisperMsg, name) then MarkPendingLfWhisper(name) end
 				end
 			end)
 		end
@@ -1093,213 +1003,92 @@ local function HandleLfWhisperReply(msg, name)
 	-- The normal recipe response starts with the configured "I can do" prefix
 	-- and includes the recipe link/materials where available.
 	EC.SendMsg(name)
+    MarkPlayerResponded(name)
+    local ticket = EC.PlayerList[name]
 
 	if EC.DB.AutoInvite then
 		local delay = math.max(0, tonumber(EC.DB.InviteTimeDelay) or 0)
 		C_Timer.After(delay, function()
-			if EC.Initialized and not EC.DBChar.Stop and EC.DB.AutoInvite then
-				C_PartyInfo.InviteUnit(name)
+			if EC.Initialized and not EC.DBChar.Stop and EC.DB.AutoInvite and not IsBlacklistedPlayer(name) and EC.PlayerList[name] == ticket then
+				InviteCustomer(name)
 			end
 		end)
 	end
 end
 
-local function GetTradePartnerName()
-	if type(UnitName) ~= "function" then return nil end
-	local name, realm = UnitName("NPC")
-	if not name then name, realm = UnitName("target") end
-	if name and realm and realm ~= "" then return name .. "-" .. realm end
-	return name
+-- Only the customer's non-traded slot describes an enchant in progress.
+-- An existing item-link enchant is not proof of work done in this trade.
+local function CaptureTradeEnchant(changedSlot)
+    if not trade or trade.closed then return end
+    local slot = TRADE_ENCHANT_SLOT or 7
+    if Secret(changedSlot) or (changedSlot and changedSlot ~= slot) then return end
+    if type(GetTradeTargetItemInfo) ~= "function" then return end
+    local ok,item,_,_,_,_,enchant = pcall(GetTradeTargetItemInfo,slot)
+    if not ok or Secret(item) or Secret(enchant) then return end
+    if type(enchant) == "string" and enchant ~= "" then
+        trade.enchant = enchant
+    elseif changedSlot == slot or trade.item ~= item then
+        trade.enchant = nil
+    end
+    trade.item = item
 end
 
-local function CaptureTradeEnchant()
-	-- Classic exposes the enchant currently being applied in the trade window
-	-- as the sixth return from GetTradeTargetItemInfo(). This is more reliable
-	-- than inspecting the target item link, which may not change until later.
-	if type(GetTradeTargetItemInfo) == "function" then
-		for slot = 1, 7 do
-			local ok, _, _, _, _, _, enchant = pcall(GetTradeTargetItemInfo, slot)
-			if ok and type(enchant) == "string" and enchant ~= "" then
-				tradeEnchantDetected = true
-				tradeEnchantName = enchant
-				return
-			end
-		end
-	end
-
-	-- Fallback for clients that expose the applied permanent enchant in the
-	-- target item link during the trade.
-	if type(GetTradeTargetItemLink) == "function" then
-		for slot = 1, 7 do
-			local ok, link = pcall(GetTradeTargetItemLink, slot)
-			if ok and type(link) == "string" then
-				local enchantID = tonumber(link:match("|Hitem:%d+:(%d+)"))
-				if enchantID and enchantID > 0 then
-					tradeEnchantDetected = true
-					if not tradeEnchantName then tradeEnchantName = "Enchant ID " .. enchantID end
-					return
-				end
-			end
-		end
-	end
-end
-
-local function FindKnownEnchantBySpellID(spellID)
-	spellID = tonumber(spellID)
-	if not spellID then return nil end
-	for recipeName, link in pairs(EC.DBChar.RecipeLinks or {}) do
-		if type(link) == "string" then
-			local recipeSpellID = tonumber(link:match("|Henchant:(%d+)"))
-			if recipeSpellID == spellID then return recipeName end
-		end
-	end
-	return nil
-end
-
-local function Event_UNIT_SPELLCAST_SUCCEEDED(unitTarget, castGUID, spellID)
-	if unitTarget ~= "player" or not tradeActive then return end
-	local recipeName = FindKnownEnchantBySpellID(spellID)
-	if recipeName then
-		tradeEnchantDetected = true
-		tradeEnchantName = recipeName
-	end
-end
-
-local function Event_TRADE_TARGET_ITEM_CHANGED()
-	CaptureTradeEnchant()
+local function Event_UNIT_SPELLCAST_SUCCEEDED(unit, _, id)
+    if not trade or trade.closed or Secret(unit) or Secret(id) or unit ~= "player" then return end
+    local name = spellIndex[tonumber(id)]
+    if name and (trade.item or not GetTradeTargetItemInfo) then trade.enchant = name end
 end
 
 local function CaptureTargetTradeMoney()
-	if type(GetTargetTradeMoney) ~= "function" then return end
-	local amount = tonumber(GetTargetTradeMoney()) or 0
-	if amount > targetTradeGold then
-		targetTradeGold = amount
-	end
+    if not trade or trade.closed then return end
+    local gold = Read(GetTargetTradeMoney)
+    if not Secret(gold) and type(gold) == "number" then trade.gold = gold end
 end
 
 local function Event_TRADE_SHOW()
-	tradeSequence = tradeSequence + 1
-	preTradeGold = GetMoney()
-	targetTradeGold = 0
-	pendingTradeGold = 0
-	tradeRecorded = false
-	tradeEnchantDetected = false
-	tradeEnchantName = nil
-	tradePartnerName = GetTradePartnerName()
-	tradePartnerClass = nil
-	-- During a trade Blizzard exposes the other player through the NPC unit token.
-	-- Save the class token with the journal entry so class colouring still works
-	-- after the player has left or logged out. Fall back to target when needed.
-	if type(UnitClass) == "function" then
-		local _, classToken = UnitClass("NPC")
-		if classToken then
-			tradePartnerClass = classToken
-		elseif UnitExists and UnitExists("target") and UnitName and UnitName("target") == tradePartnerName then
-			local _, targetClass = UnitClass("target")
-			tradePartnerClass = targetClass
-		end
-	end
-	tradeBothAccepted = false
-	tradeActive = true
-	CaptureTargetTradeMoney()
-	CaptureTradeEnchant()
+    local name, realm = Read(UnitName,"NPC")
+    local _,token = Read(UnitClass,"NPC")
+    trade = {before=GetMoney()}
+    if not Secret(name) and type(name) == "string" then
+        if not EC.IsForever and not Secret(realm) and type(realm) == "string"
+            and realm ~= "" and not name:find("-",1,true) then
+            name = name .. "-" .. realm
+        end
+        trade.player = name
+    end
+    if not Secret(token) then trade.class = token end
+    CaptureTargetTradeMoney()
+    CaptureTradeEnchant()
 end
 
-local function Event_TRADE_MONEY_CHANGED()
-	CaptureTargetTradeMoney()
-end
-
-local function Event_TRADE_ACCEPT_UPDATE(playerAccepted, targetAccepted)
-	CaptureTargetTradeMoney()
-	CaptureTradeEnchant()
-	-- Remember that both sides accepted. This gives zero-tip enchant trades a
-	-- reliable completion path even when there is no wallet change to detect.
-	if tonumber(playerAccepted) == 1 and tonumber(targetAccepted) == 1 then
-		tradeBothAccepted = true
-	end
-end
-
-local function RecordCompletedTrade(amount)
-	amount = tonumber(amount) or 0
-	if tradeRecorded then return false end
-	if not tradeEnchantDetected then
-		if EC.DBChar and EC.DBChar.Debug then print("|cFFFFD100Enchanter:|r Ignored completed gold trade: no enchanted trade item detected.") end
-		return false
-	end
-	tradeRecorded = true
-	pendingTradeGold = 0
-	RecordEarnings(amount, tradePartnerName, tradeEnchantName, tradePartnerClass)
-	if EC.DBChar and EC.DBChar.Debug then
-		print("|cFFFFD100Enchanter:|r Recorded completed trade earnings: " .. FormatMoney(amount))
-	end
-	return true
+local function Event_TRADE_ACCEPT_UPDATE()
+    CaptureTargetTradeMoney()
+    CaptureTradeEnchant()
 end
 
 local function Event_TRADE_CLOSED()
-	CaptureTargetTradeMoney()
-	CaptureTradeEnchant()
-	tradeActive = false
-	local closedSequence = tradeSequence
-	local completedByAcceptance = tradeBothAccepted
-	tradeBothAccepted = false
-	local snapshot = preTradeGold
-	preTradeGold = nil
-	pendingTradeGold = targetTradeGold or 0
-	targetTradeGold = 0
-
-	-- TRADE_CLOSED also fires on cancelled trades, so do not commit the
-	-- remembered target offer here. The UI_INFO_MESSAGE handler below waits
-	-- for Blizzard's ERR_TRADE_COMPLETE confirmation. Keep wallet-delta
-	-- checks as a fallback in case that confirmation is unavailable.
-	if snapshot ~= nil then
-		local function CheckTradeGold()
-			-- Ignore delayed callbacks from an older trade after a new trade has opened.
-			if tradeSequence ~= closedSequence or tradeRecorded then return end
-			local delta = GetMoney() - snapshot
-			if delta > 0 then
-				RecordCompletedTrade(delta)
-			end
-		end
-
-		CheckTradeGold()
-		C_Timer.After(0.2, CheckTradeGold)
-		C_Timer.After(0.75, CheckTradeGold)
-		C_Timer.After(1.5, CheckTradeGold)
-		C_Timer.After(3.0, CheckTradeGold)
-	end
-
-	-- Do not immediately assume an accepted enchant trade was a zero-tip trade.
-	-- WoW can update the player's wallet a little after TRADE_CLOSED, so an early
-	-- 0c fallback can beat the real gold-delta checks. Give every wallet check a
-	-- chance to run first; only then record 0c if no payment was observed.
-	if completedByAcceptance then
-		C_Timer.After(3.25, function()
-			if tradeSequence ~= closedSequence or tradeRecorded then return end
-			RecordCompletedTrade(pendingTradeGold or 0)
-		end)
-	end
-
-	-- Do not let a cancelled trade's remembered offer leak into a later
-	-- unrelated UI message. A successful completion message is immediate.
-	C_Timer.After(5.0, function()
-		if tradeSequence == closedSequence and not tradeRecorded then pendingTradeGold = 0 end
-	end)
+    if not trade or trade.closed then return end
+    local closed = trade
+    closed.closed = true
+    -- Completion can arrive on either side of TRADE_CLOSED. A close or
+    -- acceptance alone may also mean cancellation.
+    C_Timer.After(5,function() if trade == closed then trade = nil end end)
 end
 
-local function Event_UI_INFO_MESSAGE(errorType, message)
-	if message == ERR_TRADE_COMPLETE then
-		-- Prefer the amount the customer actually placed into the trade. This
-		-- is available before the wallet itself necessarily refreshes.
-		if pendingTradeGold > 0 then
-			RecordCompletedTrade(pendingTradeGold)
-		elseif targetTradeGold > 0 then
-			RecordCompletedTrade(targetTradeGold)
-		else
-			-- Do not commit 0c here. ERR_TRADE_COMPLETE can arrive before the
-			-- player's wallet reflects the customer's payment. TRADE_CLOSED has
-			-- already scheduled wallet-delta checks and a delayed zero-tip fallback.
-		end
-	end
+local function Event_UI_INFO_MESSAGE(_, message)
+    if not trade or Secret(message) or not ERR_TRADE_COMPLETE or message ~= ERR_TRADE_COMPLETE then return end
+    local completed = trade
+    trade = nil
+    if not completed.enchant then return end
+    local function save(gold)
+        RecordEarnings(gold, completed.player, completed.enchant, completed.class)
+    end
+    if completed.gold ~= nil then
+        save(completed.gold)
+    else
+        -- Wallet fallback is restricted to confirmed trades with no offer API.
+        save(math.max(0,GetMoney()-completed.before))
+    end
 end
 
 -- Parse chat from ChatFrame message filters, NOT from the raw CHAT_MSG_*
@@ -1311,13 +1100,22 @@ local SeenChatLineIDs = {}
 local LastSeenCleanup = 0
 
 local function WasChatLineHandled(lineID)
-	if not lineID then return false end
+	if not lineID or lineID == 0 then return false end
 	if SeenChatLineIDs[lineID] then return true end
 	SeenChatLineIDs[lineID] = GetTime()
 
 	local now = GetTime()
 	if now - LastSeenCleanup > 60 then
 		LastSeenCleanup = now
+        for player, stamp in pairs(EC.PlayerList) do
+            if now-stamp > math.max(PLAYER_RESPONSE_COOLDOWN,tonumber(EC.DB.InviteTimeDelay) or 0,tonumber(EC.DB.WhisperTimeDelay) or 0)+5 then EC.PlayerList[player]=nil end
+        end
+        for key, record in pairs(EC.PendingLfWhispers) do
+            if now-record.AskedAt > LF_WHISPER_REPLY_TIMEOUT then EC.PendingLfWhispers[key]=nil end
+        end
+        for key, untilTime in pairs(EC.ManualRejectCooldowns) do
+            if now>=untilTime then EC.ManualRejectCooldowns[key]=nil end
+        end
 		for id, stamp in pairs(SeenChatLineIDs) do
 			if now - stamp > 120 then SeenChatLineIDs[id] = nil end
 		end
@@ -1328,7 +1126,8 @@ end
 local function EnchanterChatFilter(self, event, msg, name, languageName, channelName,
 	playerName2, specialFlags, zoneChannelID, channelIndex, channelBaseName,
 	unused, lineID, guid, ...)
-	if not EC.Initialized or EC.DBChar.Stop == true then return false end
+	if issecretvalue and (issecretvalue(msg) or issecretvalue(name) or issecretvalue(zoneChannelID) or issecretvalue(lineID)) then return false end
+    if not EC.Initialized or EC.DBChar.Stop == true or type(msg) ~= "string" or type(name) ~= "string" then return false end
 
 	-- For numbered channels keep the original scope: General/Trade/local
 	-- channel IDs plus custom channels (0). Say/Yell do not use zoneChannelID.
@@ -1338,6 +1137,7 @@ local function EnchanterChatFilter(self, event, msg, name, languageName, channel
 
 	-- The same line can be routed to more than one chat frame. Parse it once.
 	if WasChatLineHandled(lineID) then return false end
+    if not Secret(guid) and guid and UnitGUID and guid == UnitGUID("player") then return false end
 
 	EC.ParseMessage(msg, name)
 	return false -- never hide or alter the player's chat message
@@ -1345,6 +1145,7 @@ end
 
 
 local function EnchanterWhisperFilter(self, event, msg, name, ...)
+    if issecretvalue and (issecretvalue(msg) or issecretvalue(name)) then return false end
 	-- Unlike public chat parsing, whisper handling is gated by a short-lived
 	-- prompt record, so only someone we just asked "what do you need?" can
 	-- enter this follow-up flow. The whisper is never hidden or modified.
@@ -1353,6 +1154,7 @@ local function EnchanterWhisperFilter(self, event, msg, name, ...)
 end
 
 local function EnchanterOutgoingWhisperFilter(self, event, msg, name, ...)
+    if issecretvalue and (issecretvalue(msg) or issecretvalue(name)) then return false end
 	-- If the enchanter manually sends one of their configured decline phrases,
 	-- suppress further LF auto-responses to that recipient for the configured time.
 	if EC.Initialized and EC.DBChar.Stop ~= true and IsManualRejectPhrase(msg) then
@@ -1387,7 +1189,8 @@ end
 function EC.OnLoad()
     EC.Tool.RegisterEvent("ADDON_LOADED",Event_ADDON_LOADED)
 	-- Do not register raw CHAT_MSG_* events here. See EnchanterChatFilter above.
-	if ChatFrame_AddMessageEventFilter then
+	local ChatFrame_AddMessageEventFilter = _G.ChatFrame_AddMessageEventFilter or (ChatFrameUtil and ChatFrameUtil.AddMessageEventFilter)
+    if ChatFrame_AddMessageEventFilter then
 		ChatFrame_AddMessageEventFilter("CHAT_MSG_CHANNEL", EnchanterChatFilter)
 		ChatFrame_AddMessageEventFilter("CHAT_MSG_SAY", EnchanterChatFilter)
 		ChatFrame_AddMessageEventFilter("CHAT_MSG_YELL", EnchanterChatFilter)
@@ -1398,14 +1201,11 @@ function EC.OnLoad()
 	end
 	EC.Tool.RegisterEvent("TRADE_SHOW",Event_TRADE_SHOW)
 	EC.Tool.RegisterEvent("TRADE_ACCEPT_UPDATE",Event_TRADE_ACCEPT_UPDATE)
-	EC.Tool.RegisterEvent("TRADE_MONEY_CHANGED",Event_TRADE_MONEY_CHANGED)
-	EC.Tool.RegisterEvent("TRADE_TARGET_ITEM_CHANGED",Event_TRADE_TARGET_ITEM_CHANGED)
+	EC.Tool.RegisterEvent("TRADE_MONEY_CHANGED",CaptureTargetTradeMoney)
+	EC.Tool.RegisterEvent("TRADE_TARGET_ITEM_CHANGED",CaptureTradeEnchant)
 	EC.Tool.RegisterEvent("UNIT_SPELLCAST_SUCCEEDED",Event_UNIT_SPELLCAST_SUCCEEDED)
 	EC.Tool.RegisterEvent("TRADE_CLOSED",Event_TRADE_CLOSED)
 	EC.Tool.RegisterEvent("UI_INFO_MESSAGE",Event_UI_INFO_MESSAGE)
 	EC.Tool.RegisterEvent("PLAYER_LOGOUT",Event_PLAYER_LOGOUT)
 	EC.Tool.RegisterEvent("PLAYER_ENTERING_WORLD",Event_PLAYER_ENTERING_WORLD)
-	EC.Tool.RegisterEvent("CRAFT_SHOW",Event_CRAFT_SHOW)
-	EC.Tool.RegisterEvent("GET_ITEM_INFO_RECEIVED",Event_GET_ITEM_INFO_RECEIVED)
 end
-

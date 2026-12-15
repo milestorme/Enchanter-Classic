@@ -1,3 +1,5 @@
+local _, EC = ...
+local LibStub = EC.PrivateStub
 local MAJOR, MINOR="LibDBIcon-1.0", 100
 local lib=LibStub:NewLibrary(MAJOR,MINOR); if not lib then return end
 lib.objects=lib.objects or {}; lib.pending=lib.pending or {}

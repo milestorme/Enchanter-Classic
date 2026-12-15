@@ -14,9 +14,11 @@
 
 ## About
 
-**Enchanter** is a lightweight World of Warcraft Classic Era addon for players offering enchanting services. It watches chat for players looking for an enchanter, matches their requests against recipes you actually know, and helps automate responding, material requirements, invitations, and trade history.
+**Enchanter** is a lightweight addon for WoW Classic Era and WoW Forever for players offering enchanting services. It watches chat for players looking for an enchanter, matches their requests against recipes you actually know, and helps automate responding, material requirements, invitations, and trade history.
 
-- **Interface:** 11509 (WoW Classic Era, patch 1.15.9)
+- **Version** 1.7.2 by Milestorme
+- **Classic Era** 1.15.9 (11509)
+- **WoW Forever** 1.60.1 (16001)
 - **Original Author:** Vyscî-Whitemane
 
 ## Features
@@ -49,7 +51,7 @@ The Journal keeps the **latest 1,000 completed enchant trades** and records:
 
 Player names use their normal **WoW class colour** when the player's class was captured with the trade.
 
-Both tipped and free enchants are recorded. A completed enchant with no tip is stored as **0c**, while tipped trades record the gold received. Old entries are automatically pruned after 1,000 trades so SavedVariables remain manageable.
+The journal requires a trade completion message and evidence of an enchant. Both tipped and free enchants are supported. A completed enchant with no tip is stored as **0c**, while tipped trades record the gold received. Old entries are automatically pruned after 1,000 trades so SavedVariables remain manageable.
 
 Lifetime totals are stored separately, so pruning old Journal entries does not reduce your lifetime statistics.
 
@@ -68,14 +70,16 @@ The tooltip also shows Enchanter's current listening and recipe status.
 
 ## Installation
 
-1. Download the addon ZIP.
+1. Exit WoW and download the Enchanter 1.7.2 ZIP. The same package works for both clients.
 2. Extract/rename the folder to `Enchanter` if necessary and place it in `Interface/AddOns/`, so the path is `Interface/AddOns/Enchanter/Enchanter.toc`.
-3. Restart WoW or `/reload`.
+3. Keep all three TOC files together. Start WoW and check the client shown in the Enchanter login message.
 
 ## Commands
 
 | Command | Description |
 |---|---|
+| `/ec test superior int offhand` | Preview recipe matches and materials locally, without sending a whisper or invite |
+| `/ec recipes` | List scanned enchants |
 | `/ec scan` | Scan and store your known enchant recipes; scan again after learning new recipes |
 | `/ec start` | Start monitoring chat for enchant requests |
 | `/ec stop` | Stop monitoring chat |
@@ -91,7 +95,7 @@ The tooltip also shows Enchanter's current listening and recipe status.
 ## Getting Started
 
 1. Log in on your enchanter and open the Enchanting profession.
-2. Run `/ec scan` to store your known recipes.
+2. Clear filters, expand every category and run `/ec scan` on each enchanter after updating.
 3. Run `/ec start` to begin watching chat.
 4. Optionally run `/ec config` to customize request patterns, aliases, blacklist, auto-invite, delays, and cooldowns.
 
@@ -99,7 +103,7 @@ Your scanned recipes and listening state persist between sessions. You normally 
 
 ## Compatibility
 
-This version targets **World of Warcraft Classic Era, patch 1.15.9** (`## Interface: 11509`) and is focused on Classic Era enchanting data rather than TBC recipes.
+English clients only. Classic Era keeps realm-qualified names. Forever keeps full character names. Open your own Enchanting window, clear filters, expand all categories and run `/ec scan`. Check `/ec recipes` for the list, including newly discovered equipment enchants. Matching is immediate. New alias fields appear when you open Options, or immediately if already open. Numeric shorthand depends on available recipe descriptions or custom aliases. A successful scan replaces your list with the visible enchants.
 
 ## Changelog
 
@@ -108,5 +112,5 @@ See [changelog.txt](changelog.txt) for the full version history.
 ## Credits
 
 - **Original Author:** Vyscî-Whitemane — creator of the original Enchanter addon and its core chat parsing/options foundation.
-- The current Classic Era version expands the addon with updated Classic compatibility, smarter matching and aliases, material responses, persistent statistics, trade tracking, the Enchanter Journal, minimap integration, and additional automation/QoL features.
+- The Classic Era release added updated Classic compatibility, smarter matching and aliases, material responses, persistent statistics, trade tracking, the Enchanter Journal, minimap integration, and additional automation/QoL features.
 

@@ -1,0 +1,25 @@
+## Interface: 16001
+## Title: Enchanter
+## Notes: Matches chat requests to known enchants on Classic Era and WoW Forever.
+## Version: 1.7.2
+## Author: Milestorme
+## IconTexture: Interface\AddOns\Enchanter\Media\enchanter_icon
+## AddonCompartmentFunc: Enchanter_OnAddonCompartmentClick
+## AddonCompartmentFuncOnEnter: Enchanter_OnAddonCompartmentEnter
+## AddonCompartmentFuncOnLeave: Enchanter_OnAddonCompartmentLeave
+## DefaultState: enabled
+## SavedVariables: EnchanterDB
+## SavedVariablesPerCharacter: EnchanterDBChar
+
+Libs/LibStub.lua
+Libs/CallbackHandler-1.0.lua
+Libs/LibDataBroker-1.1.lua
+Libs/LibDBIcon-1.0.lua
+Libs/LibGPIOptions.lua
+Libs/LibGPIToolBox.lua
+Core/Tags.lua
+Core/Options.lua
+Core/Enchanter.lua
+UI/Journal.lua
+Core/Minimap.lua
+UI/Enchanter.xml

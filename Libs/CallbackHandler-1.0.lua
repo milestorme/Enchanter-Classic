@@ -1,3 +1,5 @@
+local _, EC = ...
+local LibStub = EC.PrivateStub
 local MAJOR, MINOR = "CallbackHandler-1.0", 8
 local CH = LibStub:NewLibrary(MAJOR, MINOR); if not CH then return end
 function CH:New(target)

@@ -217,7 +217,7 @@ function Options.SetScale(x) Options.scale = x; end
 ---@param parent Frame
 ---@param name string
 local CreateScrollFrames = function(parent, name)
-	local scrollBox = CreateFrame("Frame", name, parent, "WowScrollBox") --[[@as WowScrollBox|Frame]]
+	local scrollBox = CreateFrame("Frame", name.."ScrollBox", parent, "WowScrollBox") --[[@as WowScrollBox|Frame]]
 	local scrollBar = CreateFrame("EventFrame", name.."ScrollBar", parent, "MinimalScrollBar")
 	local barPadding = 12
 	scrollBar:SetPoint("RIGHT", parent, "RIGHT", -barPadding, 0)
@@ -712,10 +712,10 @@ function Options.AddEditBoxToCurrentPanel(dbTable,key,default,labelText,width,la
 	if dbTable[key] == nil then dbTable[key] = default end
 	local cleanupText = function(text)
 		-- edge case for custom-tag editboxes; lowercase and remove extra inner spaces
-		if dbTable == GroupBulletinBoardDB.Custom then
+		if dbTable == Addon.DB.Custom then
 			text = text:lower():gsub('%s+', ' ')
 		end
-		return text:trim()
+		return text:match("^%s*(.-)%s*$")
 	end
 	editBox = Options.RegisterFrameWithSavedVar(editBox, dbTable, key, default)
 	-- Better to just update the saved var OnEnterPressed only.
@@ -733,6 +733,7 @@ function Options.AddEditBoxToCurrentPanel(dbTable,key,default,labelText,width,la
 		editBox:SetText(editBox:GetSavedValue())
 	end
 	editBox:SetScript('OnEditFocusLost', syncWithSavedVar);
+    editBox:OnSavedVarUpdate(syncWithSavedVar)
 	syncWithSavedVar();       -- run once to sync with initial value
 	editBox:SetCursorPosition(0) -- reset cursor incase saved text was added
 	-- Set tooltip if provided
