@@ -20,6 +20,7 @@ Libs/LibGPIToolBox.lua
 Core/Tags.lua
 Core/Options.lua
 Core/Enchanter.lua
+Core/ForeverPatterns.lua
 UI/Journal.lua
 Core/Minimap.lua
 UI/Enchanter.xml

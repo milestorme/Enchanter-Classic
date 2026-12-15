@@ -72,7 +72,7 @@ The tooltip also shows Enchanter's current listening and recipe status.
 
 1. Exit WoW and download the Enchanter 1.7.2 ZIP. The same package works for both clients.
 2. Extract/rename the folder to `Enchanter` if necessary and place it in `Interface/AddOns/`, so the path is `Interface/AddOns/Enchanter/Enchanter.toc`.
-3. Keep all three TOC files together. Start WoW and check the client shown in the Enchanter login message.
+3. Keep all three TOC files together. If upgrading from an earlier 1.7.2 build, replace the old Enchanter folder to remove the previous Forever manifest. Start WoW and check the client shown in the Enchanter login message.
 
 ## Commands
 
@@ -103,11 +103,15 @@ Your scanned recipes and listening state persist between sessions. You normally 
 
 ## Compatibility
 
-English clients only. Classic Era keeps realm-qualified names. Forever keeps full character names. Open your own Enchanting window, clear filters, expand all categories and run `/ec scan`. Check `/ec recipes` for the list, including newly discovered equipment enchants. Matching is immediate. New alias fields appear when you open Options, or immediately if already open. Numeric shorthand depends on available recipe descriptions or custom aliases. A successful scan replaces your list with the visible enchants.
+English clients only. Options preloads 178 equipment patterns on Forever and 131 on Classic Era. You can edit patterns before learning recipes. The character scan determines which enchants can trigger replies. Classic Era keeps realm-qualified names. Forever keeps full character names. Open your own Enchanting window, clear filters, expand all categories and run `/ec scan`. Check `/ec recipes` for the list, including newly discovered equipment enchants. Matching is immediate. Both clients have separate predefined lists of editable auto-invite phrases. Saved recipes and scans cannot add entries to either Options list. Unlisted recipes can appear in /ec recipes without triggering automatic replies. A successful scan replaces your list with the visible enchants.
+
+## Recipe references
+
+[Forever equipment recipes](https://wowforeverclasses.com/articles/enchants-by-slot-wow-forever) and [slot and effect guide](https://eternadex.com/en/verzauberungen/). Edit aliases in Options and use `/ec test` to check your known recipes.
 
 ## Changelog
 
-See [changelog.txt](changelog.txt) for the full version history.
+See [CHANGELOG.md](CHANGELOG.md) for the full version history.
 
 ## Credits
 

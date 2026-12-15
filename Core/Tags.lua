@@ -229,16 +229,6 @@ end
 
 ExpandDefaultRecipeAliases()
 
--- A recipe is eligible only if the profession window actually listed it.
-function EC.RegisterEnchant(name)
-    if not EC.DefaultRecipeTags.enGB[name] then
-        local tags = {name:lower()}
-        ExpandDefaultRecipeAliases({[name] = tags})
-        EC.DefaultRecipeTags.enGB[name] = tags
-        return true
-    end
-end
-
 local stats = {
     agility="agi", stamina="stam", strength="str", intellect="int",
     spirit="spi", ["spell power"]="sp", ["attack power"]="ap",

@@ -263,9 +263,7 @@ end
 local function FinishScan(data,linkless)
     EC.ScanPending = false
     EC.PreScanRecipeList = EC.DBChar.RecipeList
-    local discovered = 0
     for name in pairs(data.RecipeList) do
-        if EC.RegisterEnchant(name) then discovered = discovered + 1 end
         data.RecipeList[name] = true
         if not data.RecipeMats[name] and EC.DBChar.RecipeMats then
             data.RecipeMats[name] = EC.DBChar.RecipeMats[name]
@@ -275,11 +273,7 @@ local function FinishScan(data,linkless)
             data.NumericTags[name] = (EC.DBChar.NumericTags or {})[name]
         elseif data.NumericTags[name] == false then data.NumericTags[name] = nil end
     end
-    if discovered > 0 then EC.MergeDefaultCustomTags(true) end
     for field, value in pairs(data) do EC.DBChar[field] = value end
-    if discovered > 0 then
-        if EC.RefreshRecipeFields then EC.RefreshRecipeFields() end
-    end
 
 	-- Summarise the scan instead of dumping every recipe/linkless recipe into chat.
 	local totalCount, newCount, removedCount = 0, 0, 0
@@ -473,7 +467,8 @@ function EC.Init()
         return dispatch(msg,...)
     end
     for name in pairs(EC.DBChar.RecipeList) do
-        if type(name) == "string" then EC.RegisterEnchant(name); EC.DBChar.RecipeList[name]=true
+        if type(name) == "string" then
+            EC.DBChar.RecipeList[name]=true
         else EC.DBChar.RecipeList[name]=nil end
     end
     EC.OptionsInit()
@@ -607,13 +602,13 @@ function EC.InitPatterns()
             end
             index(recipe,tag,known)
         end
-        if type(aliases) == "string" and aliases:find("%S") then
+        if type(aliases) == "string" and (EC.IsForever or aliases:find("%S")) then
             for tag in aliases:gmatch("[^,]+") do configured(tag) end
         else
             for _, tag in ipairs(defaults) do configured(tag) end
         end
         if known then
-            if type(extra) == "table" then
+            if not EC.IsForever and type(extra) == "table" then
                 for _,tag in ipairs(extra) do index(recipe,tag,true) end
             end
             local link = (EC.DBChar.RecipeLinks or {})[recipe]
@@ -655,7 +650,7 @@ end
 -- who knows "Strength bracer" must NOT treat "+9 strength to bracer" as
 -- that lower enchant. The +9 request belongs to Superior Strength and should
 -- only match its explicit numeric alias if the character actually knows it.
-local ranks = {minor=true,lesser=true,greater=true,major=true,superior=true,
+local ranks = {inferior=true,grand=true,minor=true,lesser=true,greater=true,major=true,superior=true,
     excellent=true,mighty=true,powerful=true,exceptional=true}
 local function InviteCustomer(name)
     if EC.DBChar.Debug or EC.DBChar.Stop then return end

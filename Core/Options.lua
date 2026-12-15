@@ -58,6 +58,9 @@ local BadShippedAliases = {
 
 local function RemoveBadShippedAliases(recipeName, aliases)
 	local bad = BadShippedAliases[recipeName]
+    if EC.IsForever and recipeName == "Enchant Boots - Minor Speed" then
+        bad = {["speed to boots"]=true, ["speed to feet"]=true}
+    end
 	if not bad then return aliases end
 	local cleaned = {}
 	for _, alias in ipairs(aliases) do
@@ -111,8 +114,11 @@ end
 function EC.OptionsInit ()
 	-- Upgrade aliases before building the edit boxes so users immediately see new
 	-- defaults alongside all of their existing custom aliases.
-	EC.MergeDefaultCustomTags()
-	EC.OptionsBuilder.Init(
+	-- Install this catalogue once. Later logins respect edited and cleared fields.
+    local installed = EC.IsForever and EC.DB.ForeverPatternsRevision == 1
+    EC.MergeDefaultCustomTags(installed)
+    if EC.IsForever then EC.DB.ForeverPatternsRevision = 1 end
+    EC.OptionsBuilder.Init(
 		function() -- ok button
 			EC.Options.DoOk()
 		end,
@@ -236,9 +242,5 @@ function EC.OptionsInit ()
     EC.OptionsBuilder.CurrentPanel.UpdateScrollLayout()
     end
     panel:HookScript("OnShow",EC.BuildRecipeFields)
-    function EC.RefreshRecipeFields()
-        built = false
-        EC.BuildRecipeFields()
-    end
     EC.OptionsUpdate()
 end
